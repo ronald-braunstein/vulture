@@ -216,6 +216,8 @@ class Vulture(ast.NodeVisitor):
         self.code = []
         self.exit_code = ExitCode.NoDeadCode
         self.noqa_lines = {}
+        self.class_definitions = {}  # Map (filename, class_name) -> (first_lineno, last_lineno)
+        self.method_to_class = {}  # Map (filename, lineno, method_name) -> class_name
 
         report = partial(
             self._define,
@@ -259,6 +261,10 @@ class Vulture(ast.NodeVisitor):
                 self.visit(node)
             except SyntaxError as err:
                 handle_syntax_error(err)
+
+        # Map methods to their containing classes based on line numbers
+        # This is done after visiting to ensure classes have been recorded
+        self._map_methods_to_classes()
 
         # Reset the reachability internals for every module to reduce memory
         # usage.
@@ -378,7 +384,47 @@ class Vulture(ast.NodeVisitor):
 
     @property
     def unused_methods(self):
-        return _get_unused_items(self.defined_methods, self.used_names)
+        # For methods, check both bare name and qualified name (ClassName.method_name)
+        unused_items = []
+        for item in set(self.defined_methods):
+            # Get the qualified name if this method is inside a class
+            key = (item.filename, item.first_lineno, item.name)
+            qualified_name = None
+            if key in self.method_to_class:
+                class_name = self.method_to_class[key]
+                qualified_name = f"{class_name}.{item.name}"
+
+            # If we have a qualified name and it's used, mark as used
+            if qualified_name and qualified_name in self.used_names:
+                continue
+
+            # Check if bare name is used
+            # But only if no qualified usage was found - this handles:
+            # 1. Methods called without class qualification (obj.method())
+            # 2. Dynamic attribute access
+            # However, if ANOTHER class's qualified name exists (e.g., OtherClass.method_name),
+            # we should NOT mark THIS method as used just because the bare name matches
+            if item.name in self.used_names:
+                # Check if there are any CLASSNAME-qualified usages of this method name
+                # (i.e., usage via ClassName.method_name, not instance.method_name)
+                class_qualified_usages = [
+                    name for name in self.used_names
+                    if name.endswith(f".{item.name}") and
+                       any(name.startswith(f"{cls}.") for cls in [c for c in self.method_to_class.values()])
+                ]
+                if class_qualified_usages:
+                    # There are class-qualified usages, so we already checked above
+                    # Don't mark as used based on bare name alone
+                    pass
+                else:
+                    # No class-qualified usages exist, so bare name usage applies to all
+                    # This includes instance.method_name usage
+                    continue
+
+            unused_items.append(item)
+
+        unused_items.sort(key=lambda item: item.name.lower())
+        return unused_items
 
     @property
     def unused_props(self):
@@ -479,6 +525,15 @@ class Vulture(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Store):
             self._define(self.defined_attrs, node.attr, node)
         elif isinstance(node.ctx, ast.Load):
+            # If we can determine the qualified name (e.g., ClassName.method_name),
+            # track it for precise method resolution
+            # Only do this for likely class names (starting with uppercase)
+            if isinstance(node.value, ast.Name) and node.value.id[0].isupper():
+                qualified_name = f"{node.value.id}.{node.attr}"
+                self.used_names.add(qualified_name)
+
+            # Also add the bare attribute name for non-method attributes and
+            # for backwards compatibility with dynamic attribute access
             self.used_names.add(node.attr)
 
     def visit_BinOp(self, node):
@@ -547,6 +602,15 @@ class Vulture(ast.NodeVisitor):
             and not node.keywords
         )
 
+    def _map_methods_to_classes(self):
+        """Map methods to their containing classes based on line numbers."""
+        for method in self.defined_methods:
+            for (fname, class_name), (start, end) in self.class_definitions.items():
+                if fname == method.filename and start <= method.first_lineno <= end:
+                    key = (method.filename, method.first_lineno, method.name)
+                    self.method_to_class[key] = class_name
+                    break
+
     def visit_ClassDef(self, node):
         for decorator in node.decorator_list:
             if _match(
@@ -560,6 +624,9 @@ class Vulture(ast.NodeVisitor):
             self._define(
                 self.defined_classes, node.name, node, ignore=_ignore_class
             )
+            # Track the line range of this class for method qualification
+            key = (self.filename, node.name)
+            self.class_definitions[key] = (node.lineno, node.end_lineno or node.lineno)
 
     def visit_FunctionDef(self, node):
         decorator_names = [
@@ -590,6 +657,9 @@ class Vulture(ast.NodeVisitor):
             self._define(
                 self.defined_methods, node.name, node, ignore=_ignore_method
             )
+            # Note: We don't map methods to classes here because classes are
+            # visited after their methods due to Vulture's custom visit() order.
+            # The mapping is done in _map_methods_to_classes() after scanning.
         else:
             self._define(
                 self.defined_funcs, node.name, node, ignore=_ignore_function
